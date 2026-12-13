@@ -1,0 +1,124 @@
+---
+name: Release update
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+      tag_object:
+        type: string
+        default: ''
+      dry_run:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Exact stable tag (for example v0.31.0)
+        type: string
+        required: true
+      dry_run:
+        description: Preview rotation without publishing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: vicinae-release-update
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      attempt: ${{ steps.prepare.outputs.attempt }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      EXPECTED_COMMIT: ${{ inputs.commit || '' }}
+      EXPECTED_TAG_OBJECT: ${{ inputs.tag_object || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pkgcore tools
+        if: ${{ !inputs.dry_run }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pkgcore-venv"
+          "$RUNNER_TEMP/pkgcore-venv/bin/python" -m pip install \
+            'pkgcore==0.12.51' 'pkgdev==0.2.19' 'pkgcheck==0.10.49'
+          echo "$RUNNER_TEMP/pkgcore-venv/bin" >> "$GITHUB_PATH"
+      - name: Prepare and validate release
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/prepare_release.py \
+            --release-tag "$RELEASE_TAG" --commit "$EXPECTED_COMMIT" \
+            --tag-object "$EXPECTED_TAG_OBJECT" \
+            ${{ inputs.dry_run && '--dry-run' || '' }}
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Upload checked candidate
+        id: upload
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-handoff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-handoff
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish
+    needs: prepare
+    if: >-
+      !inputs.dry_run && github.repository == 'vovanbl411/vicinae-overlay' &&
+      github.ref == 'refs/heads/main' &&
+      (github.workflow_ref == 'vovanbl411/vicinae-overlay/.github/workflows/release-watcher.yml@refs/heads/main' ||
+       github.workflow_ref == 'vovanbl411/vicinae-overlay/.github/workflows/release-update.yml@refs/heads/main') &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.prepare.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      PREPARE_RESULT: ${{ needs.prepare.result }}
+      PREPARE_ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+      ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+      ARTIFACT_DIGEST: ${{ needs.prepare.outputs.artifact_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require exact artifact ID
+        run: test -n "$ARTIFACT_ID" && test -n "$ARTIFACT_DIGEST" && test -n "$PREPARE_ATTEMPT"
+      - name: Download exact candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release-handoff-download
+          digest-mismatch: error
+      - name: Validate and publish Draft PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish_release.py --download "$RUNNER_TEMP/release-handoff-download"

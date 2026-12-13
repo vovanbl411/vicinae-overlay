@@ -1,0 +1,61 @@
+---
+name: Release watcher
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview rotation without publishing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: vicinae-release-watcher
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Discover
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_update: ${{ steps.watch.outputs.has_update }}
+      release_tag: ${{ steps.watch.outputs.release_tag }}
+      commit: ${{ steps.watch.outputs.target_commit_sha }}
+      tag_object: ${{ steps.watch.outputs.tag_object_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Discover stable release
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/watch_release.py \
+            ${{ inputs.dry_run && '--dry-run' || '' }} \
+            --result-json "$RUNNER_TEMP/release.json" \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+  update:
+    name: Update
+    needs: discover
+    if: needs.discover.outputs.has_update == 'true' && github.repository == 'vovanbl411/vicinae-overlay' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/release-update.yml
+    with:
+      release_tag: ${{ needs.discover.outputs.release_tag }}
+      commit: ${{ needs.discover.outputs.commit }}
+      tag_object: ${{ needs.discover.outputs.tag_object }}
+      dry_run: ${{ inputs.dry_run || false }}
